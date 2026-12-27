@@ -1,0 +1,71 @@
+/// Published answers: FIPS 180-2, RFC 4231 and the GCM specification's own test cases.
+namespace os.crypto
+
+priv fn key_of(hex: str) -> [u8; 32] {
+    let out = [0u8; 32]
+    assert (std.enc.hex_decode(hex, mut out) ?? 0) == 32
+    out
+}
+priv fn iv_of(hex: str) -> [u8; 12] {
+    let out = [0u8; 12]
+    assert (std.enc.hex_decode(hex, mut out) ?? 0) == 12
+    out
+}
+
+test "SHA-256 and HMAC-SHA256 give the published answers" {
+    provide { SystemCrypto } {
+        let out = [0u8; 32]
+        assert Crypto.sha256("abc", mut out)
+        assert std.enc.hex_str(out) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert Crypto.sha256("", mut out)
+        assert std.enc.hex_str(out) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert Crypto.hmac_sha256("Jefe", "what do ya want for nothing?", mut out)
+        assert std.enc.hex_str(out) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    }
+}
+
+test "AES-256-GCM gives the specification's test cases 13 and 16, and opens them again" {
+    provide { SystemCrypto } {
+        let zero = Crypto.gcm_seal([0u8; 32], [0u8; 12], "", "") ?? []
+        assert std.enc.hex_str(zero) == "530f8afbc74536b9a963b4f1c4cb738b"
+        assert Crypto.gcm_open([0u8; 32], [0u8; 12], "", zero) is .Some(empty) && empty.len() == 0
+
+        let key = key_of("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+        let iv = iv_of("cafebabefacedbaddecaf888")
+        let aad = std.enc.hex_decode_vec("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+        let plain = std.enc.hex_decode_vec("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")?
+        let sealed = Crypto.gcm_seal(key, iv, aad, plain) ?? []
+        assert std.enc.hex_str(sealed) == "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b"
+        assert Crypto.gcm_open(key, iv, aad, sealed) is .Some(opened) && std.bytes.eq(opened, plain)
+    }
+}
+
+test "one changed bit anywhere, or a cut, does not open" {
+    provide { SystemCrypto } {
+        let key = [7u8; 32]
+        let iv = [9u8; 12]
+        let sealed = Crypto.gcm_seal(key, iv, "aad", "secret") ?? []
+        assert sealed.len() == 6 + TAG_LEN
+        for i in 0..sealed.len() * 8 {
+            let changed = sealed.clone()
+            changed[i / 8] = changed[i / 8] ^ (1u8 << (i % 8).to_u8())
+            assert Crypto.gcm_open(key, iv, "aad", changed) is .None
+        }
+        for len in 0..sealed.len() { assert Crypto.gcm_open(key, iv, "aad", sealed[..len]) is .None }
+        assert Crypto.gcm_open(key, iv, "aae", sealed) is .None
+        assert Crypto.gcm_open(key, iv, "", sealed) is .None
+        assert Crypto.gcm_open([8u8; 32], iv, "aad", sealed) is .None
+        assert Crypto.gcm_open(key, [8u8; 12], "aad", sealed) is .None
+    }
+}
+
+test "random bytes differ and a wipe leaves zeros" {
+    provide { SystemCrypto } {
+        let a = [0u8; 32]
+        let b = [0u8; 32]
+        assert Crypto.random(mut a) && Crypto.random(mut b)
+        assert a != b && a != [0u8; 32]
+        Crypto.wipe(mut a)
+        assert a == [0u8; 32]
+    }
+}

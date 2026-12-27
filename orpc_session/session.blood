@@ -1,0 +1,40 @@
+/// The cookie of a signed session, as the login libraries of JavaScript write it (`better-call`, Hono): the value, a dot
+/// and the HMAC-SHA256 of it in base64, percent-encoded. What the value opens is the app's own table.
+namespace orpc.session
+
+/// The value of a cookie of this name in a `Cookie` header, decoded.
+pub fn cookie(header: str, name: str) -> Option<str> {
+    let wanted = "${name}="
+    for one in header.split(";") {
+        let pair = one.trim()
+        if !pair.starts_with(wanted) { continue }
+        let value = ""
+        std.enc.push_percent_decode_lossy(mut value, pair[wanted.len()..pair.len()])
+        return .Some(value)
+    }
+    .None
+}
+
+/// `None` when the library of cryptography fails.
+pub fn signature(value: str, secret: str) -> Option<str> needs { os.crypto.Crypto } {
+    let mac = [0u8; 32]
+    if !os.crypto.Crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str(value), mut mac) { return .None }
+    .Some(std.enc.base64_str(mac, .Standard))
+}
+
+/// The value of `value.signature` when the signature fits, compared in a time that does not depend on where it differs.
+pub fn verified(signed: str, secret: str) -> Option<str> needs { os.crypto.Crypto } {
+    let parts = signed.split(".")
+    if parts.len() < 2 { return .None }
+    let given = parts[parts.len() - 1].clone()
+    let value = signed[0..signed.len() - given.len() - 1].clone()
+    let .Some(expected) = signature(value, secret) else { return .None }
+    if !std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(given)) { return .None }
+    .Some(value)
+}
+
+/// What a signed cookie of this name carries: `None` without one, and for one that was not signed with `secret`.
+pub fn signed_cookie(header: str, name: str, secret: str) -> Option<str> needs { os.crypto.Crypto } {
+    let .Some(signed) = cookie(header, name) else { return .None }
+    verified(signed, secret)
+}

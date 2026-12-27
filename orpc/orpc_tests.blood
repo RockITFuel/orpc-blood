@@ -1,0 +1,193 @@
+/// Pure-Blood checks for oRPC 1.x and 2 envelopes, date marks, errors, and Zod input refusals.
+namespace orpc
+
+const DAY: str = "2026-01-02T03:04:05.678Z"
+const OLDER: str = "1999-12-31T23:59:59.000Z"
+
+priv fn check_object(body: str) fails { BadInput } {
+    let found = Issues.new()
+    let _ = Field.of(body)?.object(mut found)
+    found.done()?
+}
+
+priv fn check_book(body: str) -> str fails { BadInput } {
+    let found = Issues.new()
+    let title = ""
+    if Field.of(body)?.object(mut found) is .Some(o) {
+        title = o.get("title").text(mut found, [.Trim, .Min(2), .Max(5)])
+        assert o.get("note").is_absent()
+        assert !o.get("note").is_null()
+        assert o.get("count").number(mut found, [.Int, .Gt(0.0)]) == 2.0
+        assert o.get("score").number(mut found, [.Int, .Gte(1.0), .Lte(5.0)]) == 5.0
+        assert o.get("price").number(mut found, [.Gt(0.5), .Lt(100.0)]) == 1.5
+        assert o.get("kind").one_of(mut found, ["a", "b"]) == "a"
+        assert o.get("flag").boolean(mut found)
+        let tags = o.get("tags").list(mut found, [.AtLeast(1), .AtMost(3)])
+        assert tags.len() == 1
+        if tags[0].object(mut found) is .Some(t) {
+            assert t.get("id").number(mut found, [.Int]) == 1.0
+            assert t.get("name").text(mut found, []) == "n"
+        }
+        let day = o.get("day")
+        let day_text = day.text(mut found, [])
+        assert day.is_text() && day_text == "2026-01-02"
+    }
+    found.done()?
+    title
+}
+
+priv fn check_title(body: str, checks: [Text]) fails { BadInput } {
+    let found = Issues.new()
+    if Field.of(body)?.object(mut found) is .Some(o) {
+        let _ = o.get("title").text(mut found, checks)
+    }
+    found.done()?
+}
+
+priv fn check_tags_capped(body: str) -> u64 fails { BadInput } {
+    let found = Issues.new()
+    let count: u64 = 0
+    if Field.of(body)?.object(mut found) is .Some(o) {
+        let items = o.get("tags").list(mut found, [.AtLeast(1), .AtMost(3)])
+        count = items.len()
+    }
+    found.done()?
+    count
+}
+
+priv fn check_wrong_fields(body: str) fails { BadInput } {
+    let found = Issues.new()
+    if Field.of(body)?.object(mut found) is .Some(o) {
+        let _ = o.get("count").number(mut found, [.Int, .Gt(0.0)])
+        let _ = o.get("kind").one_of(mut found, ["a", "b"])
+        let day = o.get("day")
+        let _ = day.text(mut found, [])
+        if day.is_text() { found.add(day, "Not a day") }
+    }
+    found.done()?
+}
+
+test "answer envelopes strip date markers and record V1 and V2 meta paths" {
+    let at = date(DAY)
+    let old = date(OLDER)
+    let payload = "{\"at\":$at,\"rows\":[{\"at\":$old,\"none\":null},[$at]],\"a.b\":{\"0\":$at,\"é \\\"q\\\"\":$old}}"
+
+    let v1 = answer(.V1, payload)
+    assert v1.status == 200
+    assert v1.body == "{\"json\":{\"at\":\"$DAY\",\"rows\":[{\"at\":\"$OLDER\",\"none\":null},[\"$DAY\"]],\"a.b\":{\"0\":\"$DAY\",\"é \\\"q\\\"\":\"$OLDER\"}},\"meta\":[[1,\"at\"],[1,\"rows\",0,\"at\"],[1,\"rows\",1,0],[1,\"a.b\",\"0\"],[1,\"a.b\",\"é \\\"q\\\"\"]]}"
+
+    let v2 = answer(.V2, payload)
+    assert v2.status == 200
+    assert v2.body == "{\"json\":{\"at\":\"$DAY\",\"rows\":[{\"at\":\"$OLDER\",\"none\":null},[\"$DAY\"]],\"a.b\":{\"0\":\"$DAY\",\"é \\\"q\\\"\":\"$OLDER\"}},\"meta\":[[\"date\",\"at\"],[\"date\",\"rows\",0,\"at\"],[\"date\",\"rows\",1,0],[\"date\",\"a.b\",\"0\"],[\"date\",\"a.b\",\"é \\\"q\\\"\"]]}"
+
+    let root_v1 = answer(.V1, at)
+    assert root_v1.body == "{\"json\":\"$DAY\",\"meta\":[[1]]}"
+    let root_v2 = answer(.V2, at)
+    assert root_v2.body == "{\"json\":\"$DAY\",\"meta\":[[\"date\"]]}"
+
+    let plain = answer(.V1, quoted("only a text"))
+    assert plain.body == "{\"json\":\"only a text\"}"
+}
+
+test "nothing, status_of, error, and internal follow V1 and V2 wire rules" {
+    let n1 = nothing(.V1)
+    assert n1.status == 200 && n1.body == "{}"
+    let n2 = nothing(.V2)
+    assert n2.status == 200 && n2.body == ""
+
+    assert status_of(.V1, "BAD_REQUEST") == 400
+    assert status_of(.V1, "UNAUTHORIZED") == 401
+    assert status_of(.V1, "FORBIDDEN") == 403
+    assert status_of(.V1, "NOT_FOUND") == 404
+    assert status_of(.V1, "CONFLICT") == 409
+    assert status_of(.V1, "UNPROCESSABLE_CONTENT") == 422
+    assert status_of(.V1, "TOO_MANY_REQUESTS") == 429
+    assert status_of(.V1, "OUT_OF_STOCK") == 500
+    assert status_of(.V2, "OUT_OF_STOCK") == 400
+
+    let e1 = error(.V1, "FORBIDDEN", "Not for you", "{\"policy\":\"isKeeper\"}")
+    assert e1.status == 403
+    assert e1.body == "{\"json\":{\"defined\":false,\"code\":\"FORBIDDEN\",\"status\":403,\"message\":\"Not for you\",\"data\":{\"policy\":\"isKeeper\"}}}"
+
+    let e2 = error(.V2, "FORBIDDEN", "Not for you", "{\"policy\":\"isKeeper\"}")
+    assert e2.status == 403
+    assert e2.body == "{\"json\":{\"defined\":false,\"code\":\"FORBIDDEN\",\"message\":\"Not for you\",\"data\":{\"policy\":\"isKeeper\"}}}"
+
+    let conflict = error(.V2, "CONFLICT", "Late", "{\"since\":${date(DAY)}}")
+    assert conflict.status == 409
+    assert conflict.body == "{\"json\":{\"defined\":false,\"code\":\"CONFLICT\",\"message\":\"Late\",\"data\":{\"since\":\"$DAY\"}},\"meta\":[[\"date\",\"data\",\"since\"]]}"
+
+    let i1 = internal(.V1)
+    assert i1.status == 500
+    assert i1.body == "{\"json\":{\"defined\":false,\"code\":\"INTERNAL_SERVER_ERROR\",\"status\":500,\"message\":\"Internal server error\"}}"
+    let i2 = internal(.V2)
+    assert i2.status == 500
+    assert i2.body == "{\"json\":{\"defined\":false,\"code\":\"INTERNAL_SERVER_ERROR\",\"message\":\"Internal Server Error\"}}"
+}
+
+test "Field.of rejects malformed JSON and treats empty body as absent json" {
+    let bad = try check_object("{")
+    assert bad is .Err(_)
+    if bad is .Err(e) {
+        let r = e.reply(.V1)
+        assert r.status == 400
+        assert r.body.contains("Malformed request.")
+        assert !r.body.contains("\"data\"")
+    }
+
+    let empty = try check_object("")
+    assert empty is .Err(_)
+    if empty is .Err(e) {
+        let r = e.reply(.V2)
+        assert r.status == 400
+        assert r.body.contains("Invalid input: expected object, received undefined")
+        assert r.body.contains("\"code\":\"invalid_type\"")
+    }
+}
+
+test "text, number, boolean, enum, list, and custom refine match Zod issues" {
+    let good = "{\"json\":{\"title\":\" ab \",\"count\":2,\"score\":5,\"price\":1.5,\"kind\":\"a\",\"flag\":true,\"tags\":[{\"id\":1,\"name\":\"n\"}],\"day\":\"2026-01-02\"}}"
+    assert check_book(good)? == "ab"
+
+    // Unicode char count: 3 emoji are 3 characters (not 6 UTF-16 code units).
+    check_title("{\"json\":{\"title\":\"😀😀😀\"}}", [.Min(2), .Max(5)])?
+
+    // Array given where string expected yields both invalid_type and length issue (Zod 4 behavior).
+    let both = try check_title("{\"json\":{\"title\":[1]}}", [.Min(2)])
+    assert both is .Err(_)
+    if both is .Err(e) {
+        let r = e.reply(.V2)
+        assert r.status == 400
+        assert r.body.contains("Invalid input: expected string, received array")
+        assert r.body.contains("Too small: expected array to have >=2 items")
+    }
+
+    // List exceeding AtMost reports too_big and does not inspect items.
+    let capped = try check_tags_capped("{\"json\":{\"tags\":[1,2,3,4]}}")
+    assert capped is .Err(_)
+    if capped is .Err(e) {
+        let r = e.reply(.V1)
+        assert r.status == 400
+        assert r.body.contains("Too big: expected array to have <=3 items")
+        assert !r.body.contains("\"code\":\"too_big\"")
+    }
+
+    // Custom refine, non-int number, enum mismatch, and V2 detailed issues.
+    let bad_fields = try check_wrong_fields("{\"json\":{\"count\":1.5,\"kind\":\"c\",\"day\":\"bad\"}}")
+    assert bad_fields is .Err(_)
+    if bad_fields is .Err(e) {
+        let r = e.reply(.V2)
+        assert r.status == 400
+        assert r.body.contains("\"format\":\"safeint\"")
+        assert r.body.contains("\"code\":\"invalid_value\"")
+        assert r.body.contains("\"code\":\"custom\"")
+        assert r.body.contains("Not a day")
+    }
+}
+
+test "trim follows JavaScript whitespace rules" {
+    assert trim("  hello  ") == "hello"
+    assert trim("\t\n\r a b \u{00a0}\u{feff}") == "a b"
+    assert trim("   ") == ""
+    assert trim("") == ""
+}

@@ -1,0 +1,12 @@
+/// Made-up oRPC server for holding `orpc` and `orpc.session` against the real TypeScript client and server.
+Package {
+    name: "orpc.sample"
+    version: "0.1.0"
+    entry: "orpc.sample.main"
+    deps: [
+        Dep { name: "orpc" }
+        Dep { name: "orpc.session", allow_ffi: true }
+        Dep { name: "os.crypto", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

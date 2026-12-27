@@ -1,0 +1,104 @@
+/// The cryptography the other packages use. Every function answers false or `.None` when the library failed or,
+/// for `gcm_open`, when the data is not authentic; no caller ever sees unauthenticated plaintext.
+namespace os.crypto
+
+pub const KEY_LEN: u64 = 32
+pub const IV_LEN: u64 = 12
+pub const TAG_LEN: u64 = 16
+pub const MAC_LEN: u64 = 32
+
+/// One call takes an `int` length, so a longer input is refused instead of cut.
+const MAX_INPUT: u64 = 1_073_741_824
+
+/// Shareable: every call makes the context it works in, and OpenSSL 3 holds no other state for them.
+pub shareable service Crypto {
+    fn sha256(data: [u8], mut out: [u8; 32]) -> bool;
+    fn hmac_sha256(key: [u8], data: [u8], mut out: [u8; 32]) -> bool;
+    fn random(mut out: [u8]) -> bool;
+    /// AES-256-GCM. The answer is the ciphertext with the 16-byte tag behind it, as Web Crypto gives it.
+    fn gcm_seal(key: [u8; 32], iv: [u8; 12], aad: [u8], plaintext: [u8]) -> Option<Vec<u8>>;
+    /// The reverse. `.None` for a wrong key, IV or AAD, or a changed ciphertext or tag.
+    fn gcm_open(key: [u8; 32], iv: [u8; 12], aad: [u8], sealed: [u8]) -> Option<Vec<u8>>;
+    /// Overwrites key material in a way the compiler cannot remove.
+    fn wipe(mut secret: [u8]);
+}
+
+/// `EVP_CTRL_AEAD_GET_TAG` and `EVP_CTRL_AEAD_SET_TAG` in OpenSSL's `evp.h`.
+const GET_TAG: i32 = 0x10
+const SET_TAG: i32 = 0x11
+
+/// The libcrypto functions behind [[Crypto]], under their C signatures.
+pub shareable extern service LibCrypto {
+    fn sha256(data: [u8], @ptr mut out: [u8]) -> Option<std.ffi.Ptr<u8>> = "SHA256";
+    fn evp_sha256() -> Option<std.ffi.Ptr<u8>> = "EVP_sha256";
+    fn hmac(digest: Option<std.ffi.Ptr<u8>>, @ptr key: [u8], key_len: i32, data: [u8], @ptr mut out: [u8], out_len: Option<std.ffi.MutPtr<u32>>) -> Option<std.ffi.Ptr<u8>> = "HMAC";
+    fn rand_bytes(@ptr mut out: [u8], len: i32) -> i32 = "RAND_bytes";
+    fn cleanse(mut out: [u8]) = "OPENSSL_cleanse";
+    fn aes_256_gcm() -> Option<std.ffi.Ptr<u8>> = "EVP_aes_256_gcm";
+    fn ctx_new() -> Option<std.ffi.Ptr<u8>> = "EVP_CIPHER_CTX_new";
+    fn ctx_free(ctx: Option<std.ffi.Ptr<u8>>) = "EVP_CIPHER_CTX_free";
+    fn ctx_ctrl(ctx: Option<std.ffi.Ptr<u8>>, what: i32, arg: i32, @ptr mut data: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    fn init(ctx: Option<std.ffi.Ptr<u8>>, cipher: Option<std.ffi.Ptr<u8>>, engine: Option<std.ffi.Ptr<u8>>, @ptr key: [u8], @ptr iv: [u8], encrypt: i32) -> i32 = "EVP_CipherInit_ex";
+    /// With a null output, the data is AAD.
+    fn update_aad(ctx: Option<std.ffi.Ptr<u8>>, out: Option<std.ffi.MutPtr<u8>>, @ptr mut out_len: [i32], @ptr data: [u8], len: i32) -> i32 = "EVP_CipherUpdate";
+    fn update(ctx: Option<std.ffi.Ptr<u8>>, @ptr mut out: [u8], @ptr mut out_len: [i32], @ptr data: [u8], len: i32) -> i32 = "EVP_CipherUpdate";
+    fn finish(ctx: Option<std.ffi.Ptr<u8>>, @ptr mut out: [u8], @ptr mut out_len: [i32]) -> i32 = "EVP_CipherFinal_ex";
+}
+
+pub layer Crypto.OpenSsl: Crypto needs { LibCrypto } {
+    fn sha256(data: [u8], mut out: [u8; 32]) -> bool { LibCrypto.sha256(data, mut out) is .Some(_) }
+    fn hmac_sha256(key: [u8], data: [u8], mut out: [u8; 32]) -> bool {
+        if key.len() > MAX_INPUT { return false }
+        LibCrypto.hmac(LibCrypto.evp_sha256(), key, key.len().to_i32(), data, mut out, .None) is .Some(_)
+    }
+    fn random(mut out: [u8]) -> bool {
+        out.len() <= MAX_INPUT && LibCrypto.rand_bytes(mut out, out.len().to_i32()) == 1
+    }
+    fn gcm_seal(key: [u8; 32], iv: [u8; 12], aad: [u8], plaintext: [u8]) -> Option<Vec<u8>> {
+        if aad.len() > MAX_INPUT || plaintext.len() > MAX_INPUT { return .None }
+        let out = std.bytes.Bytes.zeroed(plaintext.len() + TAG_LEN)
+        let ctx = LibCrypto.ctx_new()
+        if ctx is .None { return .None }
+        defer LibCrypto.ctx_free(ctx)
+        let at = plaintext.len()
+        let written = [0i32; 1]
+        if !gcm_body(ctx, 1, key, iv, aad, plaintext, mut out) { return .None }
+        if LibCrypto.finish(ctx, mut out.slice_mut(at, at + TAG_LEN), mut written) != 1 { return .None }
+        if LibCrypto.ctx_ctrl(ctx, GET_TAG, TAG_LEN.to_i32(), mut out.slice_mut(at, at + TAG_LEN)) != 1 { return .None }
+        .Some(out.into_vec())
+    }
+    fn gcm_open(key: [u8; 32], iv: [u8; 12], aad: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+        if aad.len() > MAX_INPUT || sealed.len() > MAX_INPUT || sealed.len() < TAG_LEN { return .None }
+        let at = sealed.len() - TAG_LEN
+        let tag = sealed[at..].to_vec()
+        let written = [0i32; 1]
+        // The tag's length extra: OpenSSL writes nothing there, and an empty plaintext still has a pointer.
+        let out = std.bytes.Bytes.zeroed(sealed.len())
+        let ctx = LibCrypto.ctx_new()
+        if ctx is .None { return .None }
+        defer LibCrypto.ctx_free(ctx)
+        let authentic = gcm_body(ctx, 0, key, iv, aad, sealed[..at], mut out)
+            && LibCrypto.ctx_ctrl(ctx, SET_TAG, TAG_LEN.to_i32(), mut tag) == 1
+            && LibCrypto.finish(ctx, mut out.slice_mut(at, at + TAG_LEN), mut written) == 1
+        if !authentic {
+            LibCrypto.cleanse(mut out.slice_mut(0, out.len()))
+            return .None
+        }
+        out.truncate(at)
+        .Some(out.into_vec())
+    }
+    fn wipe(mut secret: [u8]) { LibCrypto.cleanse(mut secret) }
+}
+
+/// Everything before the tag. GCM writes as many bytes as it reads.
+priv fn gcm_body(ctx: Option<std.ffi.Ptr<u8>>, encrypt: i32, key: [u8; 32], iv: [u8; 12], aad: [u8], data: [u8], mut out: std.bytes.Bytes) -> bool needs { LibCrypto } {
+    let written = [0i32; 1]
+    // 12 bytes is the default IV length of this cipher.
+    if LibCrypto.init(ctx, LibCrypto.aes_256_gcm(), .None, key, iv, encrypt) != 1 { return false }
+    if aad.len() > 0 && LibCrypto.update_aad(ctx, .None, mut written, aad, aad.len().to_i32()) != 1 { return false }
+    if data.len() == 0 { return true }
+    LibCrypto.update(ctx, mut out.slice_mut(0, data.len()), mut written, data, data.len().to_i32()) == 1 && written[0].to_u64() == data.len()
+}
+
+/// What a program provides: OpenSSL on macOS and Linux.
+pub bundle SystemCrypto = { LibCrypto, Crypto.OpenSsl }

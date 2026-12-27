@@ -1,0 +1,17 @@
+/// SHA-256, HMAC, AES-256-GCM and random bytes from OpenSSL's libcrypto. Blood's own cryptography is unaudited.
+Package {
+    name: "os.crypto"
+    version: "0.1.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "SHA256", "HMAC", "EVP_sha256", "RAND_bytes", "OPENSSL_cleanse", "EVP_aes_256_gcm",
+            "EVP_CIPHER_CTX_new", "EVP_CIPHER_CTX_free", "EVP_CIPHER_CTX_ctrl",
+            "EVP_CipherInit_ex", "EVP_CipherUpdate", "EVP_CipherFinal_ex",
+        ]
+        // Apple's public CommonCrypto has no GCM, and macOS aborts a program that links its own unversioned
+        // libcrypto. The versioned name finds only Homebrew's openssl@3, through LIBRARY_PATH (see the README at the root).
+        macos: Link { libs: ["crypto.3"] }
+        linux: Link { libs: ["crypto"] }
+    }
+}

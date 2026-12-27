@@ -1,0 +1,57 @@
+/// Pure-Blood checks for cookie parsing and HMAC-SHA256 signed session cookies.
+namespace orpc.session
+
+const SECRET: str = "made-up-secret"
+
+priv fn make_signed(value: str, secret: str) -> str needs { os.crypto.Crypto } {
+    let .Some(sig) = signature(value, secret) else { return "" }
+    "${value}.${sig}"
+}
+
+test "cookie extracts exact name and percent-decodes values" {
+    assert cookie("a=1; app.session=tok%201; b=2", "app.session") == .Some("tok 1")
+    assert cookie("app.sessions=wrong", "app.session") == .None
+    assert cookie("__Secure-app.session=val%3B%3D", "__Secure-app.session") == .Some("val;=")
+    assert cookie("", "app.session") == .None
+}
+
+test "signed_cookie accepts valid HMAC-SHA256 cookies and rejects tampered or wrong-secret ones" {
+    provide { os.crypto.SystemCrypto } {
+        let tok1 = make_signed("tok-1", SECRET)
+        assert verified(tok1, SECRET) == .Some("tok-1")
+        assert signed_cookie("sample.session=${tok1}", "sample.session", SECRET) == .Some("tok-1")
+
+        let dotted = make_signed("a.b.c", SECRET)
+        assert signed_cookie("other=1; sample.session=${dotted}; more=2", "sample.session", SECRET) == .Some("a.b.c")
+
+        let utf8 = make_signed("é ü ; =", SECRET)
+        assert verified(utf8, SECRET) == .Some("é ü ; =")
+
+        let wrong_secret = make_signed("tok-1", "another-secret")
+        assert signed_cookie("sample.session=${wrong_secret}", "sample.session", SECRET) == .None
+
+        let tampered = "tok-2.${tok1[6..tok1.len()]}"
+        assert signed_cookie("sample.session=${tampered}", "sample.session", SECRET) == .None
+
+        assert signed_cookie("sample.session=tok-1", "sample.session", SECRET) == .None
+        assert signed_cookie("sample.sessions=${tok1}", "sample.session", SECRET) == .None
+        assert signed_cookie("sample.session=", "sample.session", SECRET) == .None
+        assert signed_cookie("", "sample.session", SECRET) == .None
+    }
+}
+
+layer BrokenCrypto: os.crypto.Crypto {
+    fn sha256(_data: [u8], mut _out: [u8; 32]) -> bool { false }
+    fn hmac_sha256(_key: [u8], _data: [u8], mut _out: [u8; 32]) -> bool { false }
+    fn random(mut _out: [u8]) -> bool { false }
+    fn gcm_seal(_key: [u8; 32], _iv: [u8; 12], _aad: [u8], _plaintext: [u8]) -> Option<Vec<u8>> { .None }
+    fn gcm_open(_key: [u8; 32], _iv: [u8; 12], _aad: [u8], _sealed: [u8]) -> Option<Vec<u8>> { .None }
+    fn wipe(mut _secret: [u8]) {}
+}
+
+test "signed_cookie returns None when libcrypto fails" {
+    provide { BrokenCrypto } {
+        assert signature("tok-1", SECRET) == .None
+        assert verified("tok-1.AAAA", SECRET) == .None
+    }
+}

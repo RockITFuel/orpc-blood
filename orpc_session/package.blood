@@ -1,0 +1,9 @@
+/// Cookies and signed session cookies, for a server that takes over the sessions of a JavaScript login library.
+Package {
+    name: "orpc.session"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "os.crypto", allow_ffi: true }
+    ]
+}

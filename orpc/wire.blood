@@ -1,0 +1,145 @@
+/// The envelope of oRPC: `{"json": …, "meta": [[kind, …path]]}` for an answer, and the same around an error.
+///
+/// An answer is built as JSON text in which a `Date` is written with [[date]]; [[answer]] takes those marks out and
+/// names their places. So the places never have to be written by hand.
+namespace orpc
+
+/// `V1` is oRPC 1.x: a mark is a number and an error says its status. `V2` is oRPC 2: a mark is a name, an error has no
+/// status in its body, and no value is an empty body. Both have to be those of the client: it does not say when not.
+@derive(Copy, Eq) pub enum Version { V1, V2 }
+
+/// An empty body has no content type.
+pub struct Reply { pub status: u16, pub body: str }
+
+pub fn quoted(text: str) -> str { std.json.encode(text) }
+
+/// A `Date` of the answer: `iso` as `toISOString` gives it. The byte 1 before it never occurs in JSON by itself.
+pub fn date(iso: str) -> str {
+    let marked = "\x01"
+    marked.push(quoted(iso))
+    marked
+}
+
+/// A handler that gives nothing back.
+pub fn nothing(v: Version) -> Reply { Reply { status: 200, body: if v == .V1 { "{}" } else { "" } } }
+
+/// `marked` is one JSON value, with [[date]] where it has a `Date`. White space, as `jsonb` writes it, may stay.
+pub fn answer(v: Version, marked: str) -> Reply { Reply { status: 200, body: envelope(v, marked) } }
+
+/// The status that oRPC gives a code by itself; 500 or 400 for one of the app, by the version.
+pub fn status_of(v: Version, code: str) -> u16 {
+    match code {
+        "BAD_REQUEST" => 400,
+        "UNAUTHORIZED" => 401,
+        "FORBIDDEN" => 403,
+        "NOT_FOUND" => 404,
+        "METHOD_NOT_SUPPORTED" => 405,
+        "NOT_ACCEPTABLE" => 406,
+        "TIMEOUT" => 408,
+        "CONFLICT" => 409,
+        "PRECONDITION_FAILED" => 412,
+        "PAYLOAD_TOO_LARGE" => 413,
+        "UNSUPPORTED_MEDIA_TYPE" => 415,
+        "UNPROCESSABLE_CONTENT" => 422,
+        "TOO_MANY_REQUESTS" => 429,
+        "CLIENT_CLOSED_REQUEST" => 499,
+        "INTERNAL_SERVER_ERROR" => 500,
+        "NOT_IMPLEMENTED" => 501,
+        "BAD_GATEWAY" => 502,
+        "SERVICE_UNAVAILABLE" => 503,
+        "GATEWAY_TIMEOUT" => 504,
+        _ => if v == .V1 { 500 } else { 400 },
+    }
+}
+
+/// An `ORPCError` that the contract does not declare. `data` is marked JSON, or empty when the error has none.
+pub fn error(v: Version, code: str, message: str, data: str) -> Reply {
+    let status = status_of(v, code)
+    let said = if v == .V1 { ",\"status\":${status}" } else { "" }
+    let extra = if data.is_empty() { "" } else { ",\"data\":${data}" }
+    let body = "{\"defined\":false,\"code\":${quoted(code)}${said},\"message\":${quoted(message)}${extra}}"
+    Reply { status, body: envelope(v, body) }
+}
+
+/// What a client hears of an exception: nothing but that there was one.
+pub fn internal(v: Version) -> Reply {
+    error(v, "INTERNAL_SERVER_ERROR", if v == .V1 { "Internal server error" } else { "Internal Server Error" }, "")
+}
+
+priv fn envelope(v: Version, marked: str) -> str {
+    let bytes = std.bytes.of_str(marked)
+    let out = std.bytes.Bytes.new()
+    let marks: Vec<str> = []
+    let path: Vec<str> = []
+    let at: u64 = 0
+    let kind = if v == .V1 { "1" } else { "\"date\"" }
+    walk(bytes, mut at, mut out, mut path, mut marks, kind)
+    let written = std.bytes.Bytes.into_vec(move out)
+    let body = std.text.from_utf8_lossy(written)
+    if marks.is_empty() { return "{\"json\":${body}}" }
+    "{\"json\":${body},\"meta\":[${std.text.join(marks, ",")}]}"
+}
+
+priv fn space(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    while at < bytes.len() && (bytes[at] == ' ' || bytes[at] == '\n' || bytes[at] == '\r' || bytes[at] == '\t') {
+        out.push_byte(bytes[at])
+        at += 1
+    }
+}
+
+/// Copies the next byte, which is a bracket, a colon or a comma.
+priv fn take(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) {
+    if at < bytes.len() {
+        out.push_byte(bytes[at])
+        at += 1
+    }
+}
+
+priv fn take_text(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes) -> str {
+    let start = at
+    at += 1
+    while at < bytes.len() && bytes[at] != '"' { at += if bytes[at] == '\\' { 2 } else { 1 } }
+    at += 1
+    let end = if at > bytes.len() { bytes.len() } else { at }
+    out.push_bytes(bytes[start..end])
+    std.text.from_utf8_lossy(bytes[start..end])
+}
+
+/// One value: copies it, and notes the path of every mark in it in the order of the values.
+priv fn walk(bytes: [u8], mut at: u64, mut out: std.bytes.Bytes, mut path: Vec<str>, mut marks: Vec<str>, kind: str) {
+    space(bytes, mut at, mut out)
+    if at >= bytes.len() { return }
+    if bytes[at] == 1 {
+        let mark: Vec<str> = [kind.clone()]
+        for step in path { mark.push(step.clone()) }
+        marks.push("[${std.text.join(mark, ",")}]")
+        at += 1
+    }
+    let first = bytes[at]
+    if first == '"' {
+        let _ = take_text(bytes, mut at, mut out)
+    } else if first == '{' || first == '[' {
+        let close: u8 = if first == '{' { '}' } else { ']' }
+        take(bytes, mut at, mut out)
+        space(bytes, mut at, mut out)
+        let index: u64 = 0
+        while at < bytes.len() && bytes[at] != close {
+            if first == '{' {
+                space(bytes, mut at, mut out)
+                path.push(take_text(bytes, mut at, mut out))
+                space(bytes, mut at, mut out)
+                take(bytes, mut at, mut out)
+            } else {
+                path.push("${index}")
+            }
+            walk(bytes, mut at, mut out, mut path, mut marks, kind)
+            let _ = path.pop() ?? ""
+            index += 1
+            space(bytes, mut at, mut out)
+            if at < bytes.len() && bytes[at] == ',' { take(bytes, mut at, mut out) }
+        }
+        take(bytes, mut at, mut out)
+    } else {
+        while at < bytes.len() && bytes[at] != ',' && bytes[at] != '}' && bytes[at] != ']' { take(bytes, mut at, mut out) }
+    }
+}

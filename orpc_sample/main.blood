@@ -1,0 +1,98 @@
+/// A server with made-up procedures, for the test that holds `orpc` against the real client and server. The same ones
+/// stand in `test/server.ts`.
+namespace orpc.sample
+
+const DAY: str = "2026-01-02T03:04:05.678Z"
+const OLDER: str = "1999-12-31T23:59:59.000Z"
+
+priv fn dates() -> str {
+    let at = orpc.date(DAY)
+    let old = orpc.date(OLDER)
+    "{\"at\":$at,\"rows\":[{\"at\":$old,\"none\":null},{\"at\":null},[],{},[$at,null,$old]],\"a.b\":{\"0\":$at,\"\":$old,\"é \\\"q\\\"\":$at},\"text\":\"}],{[,:\",\"number\":-1.5,\"yes\":true}"
+}
+
+priv fn label(value: orpc.Field, mut found: orpc.Issues) -> str {
+    let day = value.text(mut found, [])
+    let b = std.bytes.of_str(day)
+    if value.is_text() && !(b.len() == 10 && b[4] == '-' && b[7] == '-') { found.add(value, "Not a day") }
+    day
+}
+
+/// Every field in the order of the zod object, so that the issues stand in zod's order.
+priv fn book(body: str) -> str fails { orpc.BadInput } {
+    let found = orpc.Issues.new()
+    let out = ""
+    if orpc.Field.of(body)?.object(mut found) is .Some(o) {
+        let title = o.get("title").text(mut found, [.Min(2), .Max(5)])
+        let note = o.get("note")
+        let noted = if note.is_absent() { "" } else { note.text(mut found, [.Trim, .Max(6)]) }
+        let count = o.get("count").number(mut found, [.Int, .Gt(0.0)])
+        let score = o.get("score").number(mut found, [.Int, .Gte(1.0), .Lte(5.0)])
+        let price = o.get("price").number(mut found, [.Gt(0.5), .Lt(100.0)])
+        let kind = o.get("kind").one_of(mut found, ["a", "b"])
+        let flag = o.get("flag").boolean(mut found)
+        let ids: Vec<str> = []
+        for tag in o.get("tags").list(mut found, [.AtLeast(1), .AtMost(3)]) {
+            if tag.object(mut found) is .Some(t) {
+                let id = t.get("id").number(mut found, [.Int])
+                let name = t.get("name").text(mut found, [])
+                ids.push("{\"id\":$id,\"name\":${orpc.quoted(name)}}")
+            }
+        }
+        let day = label(o.get("day"), mut found)
+        out = "{\"title\":${orpc.quoted(title)},\"note\":${orpc.quoted(noted)},\"count\":$count,\"score\":$score,\"price\":$price,\"kind\":${orpc.quoted(kind)},\"flag\":$flag,\"tags\":[${std.text.join(ids, ",")}],\"day\":${orpc.quoted(day)}}"
+    }
+    found.done()?
+    out
+}
+
+/// The `name` of the input, for the signed cookie of the test.
+priv fn run(v: orpc.Version, name: str, body: str, header: str) -> orpc.Reply needs { os.crypto.Crypto } {
+    match name {
+        "echo/dates" => orpc.answer(v, dates()),
+        "echo/day" => orpc.answer(v, orpc.date(DAY)),
+        "echo/text" => orpc.answer(v, orpc.quoted("only a text")),
+        "echo/empty" => orpc.answer(v, "{\"a\": [ ], \"b\": { }, \"c\": [1, 2]}"),
+        "echo/nothing" => orpc.nothing(v),
+        "form/book" => try { orpc.answer(v, book(body)?) } catch { e => e.reply(v) },
+        "fail/unauthorized" => orpc.error(v, "UNAUTHORIZED", "Unauthorized", ""),
+        "fail/forbidden" => orpc.error(v, "FORBIDDEN", "Not for you", "{\"policy\":\"isKeeper\"}"),
+        "fail/notFound" => orpc.error(v, "NOT_FOUND", "Gone \"away\"", ""),
+        "fail/conflict" => orpc.error(v, "CONFLICT", "Late", "{\"since\":${orpc.date(DAY)},\"tries\":[${orpc.date(OLDER)}]}"),
+        "fail/own" => orpc.error(v, "OUT_OF_STOCK", "Nothing left", ""),
+        "fail/crash" => orpc.internal(v),
+        "session/who" => match orpc.session.signed_cookie(header, "sample.session", "made-up-secret") {
+            .Some(token) => orpc.answer(v, orpc.quoted(token)),
+            .None => orpc.error(v, "UNAUTHORIZED", "Unauthorized", ""),
+        },
+        _ => orpc.error(v, "NOT_FOUND", "Not Found", ""),
+    }
+}
+
+const ROUTES: [str; 13] = [
+    "echo/dates", "echo/day", "echo/text", "echo/empty", "echo/nothing", "form/book", "fail/unauthorized", "fail/forbidden",
+    "fail/notFound", "fail/conflict", "fail/own", "fail/crash", "session/who",
+]
+
+layer Sample: http.App needs { std.sys.Env, os.crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() { b.add(.Post, "/rpc/${ROUTES[i]}", i.to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let v: orpc.Version = if (std.sys.Env.var("ORPC_VERSION") ?? "1") == "2" { .V2 } else { .V1 }
+        let body = std.text.from_utf8_lossy(req.body_bytes())
+        let reply = run(v, ROUTES[req.route_id.to_u64()], body, req.header("cookie") ?? "")
+        // No value in oRPC 2 is an empty body without a content type.
+        if reply.body.is_empty() { return http.Response.empty(reply.status) }
+        http.Response.bytes(reply.status, std.bytes.of_str(reply.body)).with_content_type("application/json")
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, http.RouteConflict } {
+    provide { std.sys.Host, os.crypto.SystemCrypto, Sample } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8787")?
+        http.serve(port.to_u16())?
+    }
+}

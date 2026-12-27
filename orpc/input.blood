@@ -1,0 +1,230 @@
+/// An input as zod reads it: every field is asked, and the refusal lists all that is wrong, with zod's own sentences.
+///
+/// ```blood
+/// let found = orpc.Issues.new()
+/// if orpc.Field.of(body)?.object(mut found) is .Some(o) {
+///     title = o.get("title").text(mut found, [.Min(2), .Max(5)])
+/// }
+/// found.done()?
+/// ```
+namespace orpc
+
+/// A `BAD_REQUEST`. oRPC 1 sends of each issue the sentence and the path, oRPC 2 the whole issue of zod. Both are empty
+/// for a body that is no JSON.
+pub struct BadInput { pub message: str, pub brief: str, pub whole: str }
+
+pub fn BadInput.reply(e: BadInput, v: Version) -> Reply { error(v, "BAD_REQUEST", e.message, if v == .V1 { e.brief } else { e.whole }) }
+
+pub struct Issues { priv brief: Vec<str> = [], priv whole: Vec<str> = [] }
+
+pub fn Issues.new() -> Issues { Issues {} }
+
+/// A `refine` of the app, with its own sentence.
+pub fn Issues.add(mut found: Issues, field: Field, message: str) { found.issue(field, message, "\"code\":\"custom\"") }
+
+priv fn Issues.issue(mut found: Issues, field: Field, message: str, rest: str) {
+    let said = "\"message\":${quoted(message)},\"path\":[${field.path}]"
+    found.brief.push("{$said}")
+    found.whole.push("{$said,$rest}")
+}
+
+pub fn Issues.done(found: Issues) fails { BadInput } {
+    if found.brief.is_empty() { return }
+    fail BadInput { message: "Input validation failed", brief: "{\"issues\":[${std.text.join(found.brief, ",")}]}", whole: "{\"issues\":[${std.text.join(found.whole, ",")}]}" }
+}
+
+/// A place in the input. It can be absent, which is JavaScript's `undefined`.
+pub struct Field { priv value: Option<std.json.Value>, priv path: str }
+
+/// The `json` of a request body; other keys, such as the marks of an input, are passed over.
+pub fn Field.of(body: str) -> Field fails { BadInput } {
+    let text = if body.is_empty() { "{}" } else { body.clone() }
+    let whole = try { std.json.Value.parse(text)? } catch {
+        _ => fail BadInput { message: "Malformed request. Ensure the request body is properly formatted and the 'Content-Type' header is set correctly.", brief: "", whole: "" }
+    }
+    let value: Option<std.json.Value> = if whole.get_view("json") is .Some(found) { .Some(found.to_owned()) } else { .None }
+    Field { value, path: "" }
+}
+
+priv fn Field.step(f: Field, step: str) -> str { if f.path.is_empty() { step.clone() } else { "${f.path},${step}" } }
+
+/// `.optional()` passes over an absent field, `.nullable()` over a `null`.
+pub fn Field.is_absent(f: Field) -> bool { f.value.is_none() }
+
+pub fn Field.is_null(f: Field) -> bool { if f.value is .Some(v) { v.is_null() } else { false } }
+
+/// zod runs a `refine` only on a value of the right kind: ask this before [[Issues.add]].
+pub fn Field.is_text(f: Field) -> bool { if f.value is .Some(v) { v.is_str() } else { false } }
+
+/// What JavaScript calls the value, as zod says what it got.
+priv fn Field.got(f: Field) -> str {
+    let .Some(v) = f.value else { return "undefined" }
+    if v.is_str() { "string" } else if v.is_number() { "number" } else if v.is_bool() { "boolean" }
+    else if v.is_null() { "null" } else if v.is_array() { "array" } else { "object" }
+}
+
+priv fn Field.wrong(f: Field, mut found: Issues, wanted: str) {
+    found.issue(f, "Invalid input: expected ${wanted}, received ${f.got()}", "\"code\":\"invalid_type\",\"expected\":${quoted(wanted)}")
+}
+
+/// A bound that a value does not keep. `unit` is what zod counts of it: ` characters`, ` items`, or nothing.
+priv fn Issues.bound(mut found: Issues, field: Field, origin: str, is_small: bool, limit: str, is_inclusive: bool, unit: str) {
+    let sign = if is_small { if is_inclusive { ">=" } else { ">" } } else if is_inclusive { "<=" } else { "<" }
+    let size = if is_small { "Too small" } else { "Too big" }
+    let code = if is_small { "too_small" } else { "too_big" }
+    let key = if is_small { "minimum" } else { "maximum" }
+    let verb = if unit.is_empty() { "to be" } else { "to have" }
+    found.issue(field, "$size: expected $origin $verb $sign$limit$unit", "\"code\":\"$code\",\"origin\":\"$origin\",\"$key\":$limit,\"inclusive\":$is_inclusive")
+}
+
+/// `None` when it is no object; then its fields are not asked, as zod does.
+pub fn Field.object(f: Field, mut found: Issues) -> Option<Field> {
+    if f.value is .Some(v) && v.is_object() { return .Some(Field { value: f.value.clone(), path: f.path.clone() }) }
+    f.wrong(mut found, "object")
+    .None
+}
+
+pub fn Field.get(f: Field, name: str) -> Field {
+    let value: Option<std.json.Value> = if f.value is .Some(v) && v.get_view(name) is .Some(found) { .Some(found.to_owned()) } else { .None }
+    Field { value, path: f.step(quoted(name)) }
+}
+
+/// The checks of `z.number()`, in the order in which they were written. `.positive()` is `Gt(0.0)`, `.min(1)` is
+/// `Gte(1.0)`: zod says them differently.
+@derive(Copy) pub enum Num { Int, Gt(f64), Gte(f64), Lt(f64), Lte(f64) }
+
+priv fn shown(n: f64) -> str {
+    let whole = n.to_i64()
+    if whole.to_f64() == n { "$whole" } else { "$n" }
+}
+
+pub fn Field.number(f: Field, mut found: Issues, checks: [Num]) -> f64 {
+    let n = if f.value is .Some(v) && v.as_f64() is .Some(given) { given } else { f.wrong(mut found, "number"); return 0.0 }
+    for check in checks {
+        match check {
+            .Int => if n.to_i64().to_f64() != n {
+                found.issue(f, "Invalid input: expected int, received number", "\"code\":\"invalid_type\",\"expected\":\"int\",\"format\":\"safeint\"")
+                return n
+            },
+            .Gt(least) => if n <= least { found.bound(f, "number", true, shown(least), false, "") },
+            .Gte(least) => if n < least { found.bound(f, "number", true, shown(least), true, "") },
+            .Lt(most) => if n >= most { found.bound(f, "number", false, shown(most), false, "") },
+            .Lte(most) => if n > most { found.bound(f, "number", false, shown(most), true, "") },
+        }
+    }
+    n
+}
+
+/// The checks of `z.string()` in the order in which they were written: `Trim` changes what the ones after it see.
+@derive(Copy) pub enum Text { Trim, Min(u64), Max(u64) }
+
+/// zod counts a length in characters, not in the UTF-16 units of `length`.
+priv fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279
+}
+
+/// JavaScript's `trim`.
+pub fn trim(text: str) -> str {
+    let start: u64 = 0
+    let end: u64 = 0
+    let at: u64 = 0
+    let has_text = false
+    for c in text.chars() {
+        let next = at + utf8_len(c)
+        if !is_space(c) {
+            if !has_text { start = at }
+            has_text = true
+            end = next
+        }
+        at = next
+    }
+    if has_text { text[start..end].clone() } else { "" }
+}
+
+priv fn utf8_len(c: u32) -> u64 { if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 } }
+
+/// zod asks a length of anything that has one: a list where text belongs gets the refusal of its kind, and also those of
+/// its length.
+priv fn Field.sized(f: Field, mut found: Issues, length: u64, is_text: bool, is_small: bool, limit: u64) {
+    if (is_small && length >= limit) || (!is_small && length <= limit) { return }
+    let origin = if is_text { "string" } else { "array" }
+    let unit = if is_text { " characters" } else { " items" }
+    found.bound(f, origin, is_small, "$limit", true, unit)
+}
+
+pub fn Field.text(f: Field, mut found: Issues, checks: [Text]) -> str {
+    let text = ""
+    let is_text = false
+    let items: u64 = 0
+    if f.value is .Some(v) && v.as_str() is .Some(given) {
+        text = given
+        is_text = true
+    } else {
+        f.wrong(mut found, "string")
+        if f.value is .Some(v) && v.is_array() { items = v.len() } else { return "" }
+    }
+    for check in checks {
+        match check {
+            .Trim => if is_text { text = trim(text) },
+            .Min(least) => f.sized(mut found, if is_text { chars(text) } else { items }, is_text, true, least),
+            .Max(most) => f.sized(mut found, if is_text { chars(text) } else { items }, is_text, false, most),
+        }
+    }
+    text
+}
+
+pub fn Field.boolean(f: Field, mut found: Issues) -> bool {
+    if f.value is .Some(v) && v.as_bool() is .Some(given) { return given }
+    f.wrong(mut found, "boolean")
+    false
+}
+
+/// `z.enum([…])`: zod says the same whatever stands there.
+pub fn Field.one_of(f: Field, mut found: Issues, options: [str]) -> str {
+    if f.value is .Some(v) && v.as_str() is .Some(given) {
+        for option in options { if option == given { return given } }
+    }
+    let all: Vec<str> = []
+    for option in options { all.push(quoted(option)) }
+    found.issue(f, "Invalid option: expected one of ${std.text.join(all, "|")}", "\"code\":\"invalid_value\",\"values\":[${std.text.join(all, ",")}]")
+    ""
+}
+
+/// The checks of `z.array()`. The items of a list that is too long are not asked, so none are given.
+@derive(Copy) pub enum Size { AtLeast(u64), AtMost(u64) }
+
+pub fn Field.list(f: Field, mut found: Issues, checks: [Size]) -> Vec<Field> {
+    let all: Vec<Field> = []
+    let length: u64 = 0
+    let is_text = false
+    if f.value is .Some(v) && v.is_array() {
+        for i in 0..v.len() {
+            let value: Option<std.json.Value> = if v.at_view(i) is .Some(item) { .Some(item.to_owned()) } else { .None }
+            all.push(Field { value, path: f.step("$i") })
+        }
+        length = all.len()
+    } else {
+        f.wrong(mut found, "array")
+        if f.value is .Some(v) && v.as_str() is .Some(given) {
+            is_text = true
+            length = chars(given)
+        } else { return all }
+    }
+    for check in checks {
+        match check {
+            .AtLeast(least) => f.sized(mut found, length, is_text, true, least),
+            .AtMost(most) => if length > most {
+                f.sized(mut found, length, is_text, false, most)
+                let none: Vec<Field> = []
+                return none
+            },
+        }
+    }
+    all
+}

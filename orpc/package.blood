@@ -1,0 +1,6 @@
+/// The wire of oRPC: the envelope, date marks, errors, and the refusals of a zod input.
+Package {
+    name: "orpc"
+    version: "0.1.0"
+    caps: []
+}

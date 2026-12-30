@@ -6,7 +6,7 @@
 > **Experimental AI slop — not production software.**
 > This is an AI-generated experiment put online as-is in case anyone wants to waste some tokens exploring or building on it. Expect rough edges and no maintenance guarantees.
 
-Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.25`) implementation of the [oRPC](https://github.com/unnoq/orpc) v1 & v2 HTTP wire protocol, [Zod](https://github.com/colinhacks/zod) 4 input validation refusals, and HMAC-SHA256 signed session cookies.
+Pure-[Blood](https://github.com/anomalyco/blood) (`0.0.28`) implementation of the [oRPC](https://github.com/unnoq/orpc) v1 & v2 HTTP wire protocol, [Zod](https://github.com/colinhacks/zod) 4 input validation refusals, and HMAC-SHA256 signed session cookies.
 
 A Blood server using `orpc-blood` speaks the same byte-for-byte JSON wire format as a TypeScript `@orpc/server` so an existing `@orpc/client` cannot tell them apart.
 
@@ -21,7 +21,7 @@ A Blood server using `orpc-blood` speaks the same byte-for-byte JSON wire format
 
 ## Install
 
-Blood `0.0.25`. Add the `Dep` entries to your `package.blood` (and `grants` to your `workspace.blood` or `package.blood`), then run `blood pkg lock && blood check`.
+Blood `0.0.28`. Add the `Dep` entries to your `package.blood` (and `grants` to your `workspace.blood` or `package.blood`), then run `blood pkg lock && blood check`.
 
 ### `orpc` (zero dependencies, pure Blood)
 
@@ -50,7 +50,7 @@ Grant `os.crypto` FFI access (unless `os.crypto` is already in your own `deps`):
 
 ```blood
 grants: [
-    Grant { via: ["orpc.session", "os.crypto"], allow_ffi: true }
+    Grant { via: ["orpc.session", "os.crypto"], source: .Git { url: "https://github.com/RockITFuel/orpc-blood", path: "os_crypto" }, allow_ffi: true }
 ]
 ```
 

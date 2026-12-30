@@ -13,7 +13,7 @@ import type { Value } from "./server.ts";
 const BLOOD = [
   process.env["BLOOD"],
   Bun.which("blood") ?? undefined,
-  join(homedir(), ".cache/blood-exp/blood-0.0.25/blood"),
+  join(homedir(), ".cache/blood-exp/blood-0.0.28/blood"),
 ].find((path) => path !== undefined && existsSync(path));
 
 const IS_READY = BLOOD !== undefined && existsSync(join(import.meta.dir, "node_modules/server-1"));

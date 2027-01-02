@@ -1,7 +1,7 @@
 # orpc for Blood
 
 A server in Blood that an oRPC client cannot tell from the one in TypeScript. For oRPC **1.17.3** and **2.0.0-beta.48**,
-with Blood **0.0.28**.
+with Blood **0.0.30**.
 
 | Package        | Folder         | What it does                                                                                                   |
 | -------------- | -------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -83,7 +83,7 @@ Optional cross-check harness against the real `@orpc/client`, `@orpc/server` (1.
 ```sh
 cp orpc_sample/test/package.json <an empty folder> && (cd <it> && bun install --ignore-scripts)
 ln -s <it>/node_modules orpc_sample/test/node_modules
-bun test orpc_sample/test/orpc.test.ts    # BLOOD=<compiler 0.0.28>; needs LIBRARY_PATH to hold libcrypto
+bun test orpc_sample/test/orpc.test.ts    # BLOOD=<compiler 0.0.30>; needs LIBRARY_PATH to hold libcrypto
 ```
 
 Without `orpc_sample/test/node_modules` or the compiler, the Bun parity tests are skipped cleanly.
